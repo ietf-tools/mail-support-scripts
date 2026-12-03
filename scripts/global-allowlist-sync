@@ -9,6 +9,8 @@ Sync global allowlist to Mailman, Postconfirm and rspamd.
 This script maintains the single source of truth for "known good senders":
 1. Fetches active emails from Datatracker API
 2. Fetches all Mailman subscribers + accept_these_nonmembers
+   and drops postconfirm never_allow and Mailman-banned addresses
+   (global and per-list bans, including ^pattern bans)
 3. Syncs combined list to global-whitelist@ietf.org Mailman list
 4. Syncs to postconfirm's senders table
 5. Syncs postconfirm-confirmed senders to rspamd's trusted_senders Redis hash
@@ -159,6 +161,32 @@ class MailmanClient:
         logger.debug("got %d accept_these_nonmembers entries", len(emails))
         return emails
 
+    def get_banned(self) -> tuple[set[str], list[re.Pattern]]:
+        """
+        Fetch site-wide and per-list bans. Returns exact addresses and
+        compiled ^pattern bans, matched as Mailman does (re.match, ignoring
+        case). Errors are not caught: syncing without bans would put
+        banned addresses back on the allowlists.
+        """
+        logger.info("fetching banned addresses from mailman...")
+        entries = [ban.email for ban in self.client.bans]
+        for mlist in self.client.lists:
+            entries.extend(ban.email for ban in mlist.bans)
+
+        exact = set()
+        patterns = []
+        for entry in entries:
+            if entry.startswith("^"):
+                try:
+                    patterns.append(re.compile(entry, re.IGNORECASE))
+                except re.error as e:
+                    logger.warning("skipping invalid ban pattern %r: %s", entry, e)
+            else:
+                exact.add(entry.lower())
+
+        logger.debug("got %d banned addresses and %d ban patterns", len(exact), len(patterns))
+        return exact, patterns
+
     def get_global_allowlist(self):
         for mlist in self.client.lists:
             if mlist.fqdn_listname == GLOBAL_ALLOWLIST_FQDN:
@@ -205,6 +233,13 @@ class MailmanClient:
                 logger.error("error subscribing %s: %s", addr, e)
 
         return len(to_add), len(to_remove)
+
+
+def find_banned(addresses: set[str], exact: set[str], patterns: list[re.Pattern]) -> set[str]:
+    return {
+        addr for addr in addresses
+        if addr in exact or any(p.match(addr) for p in patterns)
+    }
 
 
 def get_postconfirm_db_connection():
@@ -378,6 +413,14 @@ def main():
     never_allow = fetch_never_allow_addresses()
     addresses -= never_allow
     confirmed -= never_allow
+
+    banned_exact, banned_patterns = mm.get_banned()
+    banned = find_banned(addresses | confirmed, banned_exact, banned_patterns)
+    addresses -= banned
+    confirmed -= banned
+    logger.info("dropped %d banned addresses", len(banned))
+    for addr in sorted(banned):
+        logger.debug("banned: %s", addr)
 
     logger.info("total unique addresses: %d", len(addresses))
 
