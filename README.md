@@ -94,6 +94,8 @@ Syncs known-good senders from Datatracker and Mailman to both the Mailman global
 
 Redis fields written by this script have the value `global-allowlist-sync`; only those fields are ever removed, so entries added by other means are left alone.
 
+For `@gmail.com` and `@googlemail.com` addresses, the Redis hash also gets the form without dots or a `+tag` (`first.last+ietf@gmail.com` → `firstlast@gmail.com`). Gmail sends with the account's own address as the envelope sender, so a member subscribed with dots posts from the dotless form, which rspamd's exact lookup would otherwise miss. Mailman and postconfirm get the addresses unchanged.
+
 ```bash
 global-allowlist-sync                    # dry-run, show what would change
 global-allowlist-sync --apply            # apply changes

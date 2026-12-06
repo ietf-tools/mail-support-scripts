@@ -241,6 +241,29 @@ def find_banned(addresses: set[str], exact: set[str], patterns: list[re.Pattern]
     }
 
 
+GMAIL_DOMAINS = ("gmail.com", "googlemail.com")
+
+
+def gmail_canonical_forms(addresses: set[str]) -> set[str]:
+    """
+    Gmail ignores dots and +tags in the local part, and sends with the
+    account's own address as the envelope sender. A member subscribed as
+    first.last@gmail.com therefore posts with an envelope of
+    firstlast@gmail.com, which rspamd's exact lookup does not match.
+    Return the dotless, untagged form of each Gmail address that is not
+    already in the set. It is the same mailbox, so it gets the same trust.
+    """
+    forms = set()
+    for addr in addresses:
+        local, _, domain = addr.rpartition("@")
+        if domain not in GMAIL_DOMAINS or not local:
+            continue
+        canonical = local.split("+", 1)[0].replace(".", "")
+        if canonical:
+            forms.add(f"{canonical}@{domain}")
+    return forms - addresses
+
+
 def get_postconfirm_db_connection():
     conninfo = f"host={POSTCONFIRM_DB_HOST} port={POSTCONFIRM_DB_PORT} dbname={POSTCONFIRM_DB_NAME} user={POSTCONFIRM_DB_USER} password={POSTCONFIRM_DB_PASS}"
     return psycopg.connect(conninfo)
@@ -420,6 +443,14 @@ def main():
     logger.info("dropped %d banned addresses", len(banned))
     for addr in sorted(banned):
         logger.debug("banned: %s", addr)
+
+    # rspamd only: Mailman and postconfirm keep the addresses as given. Built
+    # from the unbanned set and checked against the bans itself, so a ban on
+    # either form keeps the dotless form out.
+    gmail_forms = gmail_canonical_forms(confirmed)
+    gmail_forms -= find_banned(gmail_forms, banned_exact, banned_patterns)
+    confirmed |= gmail_forms
+    logger.info("added %d dotless gmail forms for rspamd", len(gmail_forms))
 
     logger.info("total unique addresses: %d", len(addresses))
 
