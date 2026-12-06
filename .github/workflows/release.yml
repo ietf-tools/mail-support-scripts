@@ -36,7 +36,7 @@ jobs:
 
       - name: Check the chart version matches the tag
         run: |
-          version=$(helm show chart charts/mail-support-scripts | awk '$1 == "version:" { print $2 }')
+          version=$(yq '.version' charts/mail-support-scripts/Chart.yaml)
           if [ "$version" != "$TAG" ]; then
             echo "::error::charts/mail-support-scripts/Chart.yaml has version '$version' but the release tag is '$TAG'. Bump the chart version before releasing."
             exit 1
