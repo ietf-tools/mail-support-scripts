@@ -82,6 +82,9 @@ ES_HOSTNAME = os.environ.get("ES_HOSTNAME", "mx")
 ES_API_KEY = os.environ.get("ES_API_KEY")
 # "user:password", for running by hand only; production uses ES_API_KEY
 ES_BASIC_AUTH = os.environ.get("ES_BASIC_AUTH")
+# Cloudflare Access service token, when ES_URL is behind Cloudflare Access
+CF_ACCESS_CLIENT_ID = os.environ.get("CF_ACCESS_CLIENT_ID")
+CF_ACCESS_CLIENT_SECRET = os.environ.get("CF_ACCESS_CLIENT_SECRET")
 ES_MAX_LAG_MINUTES = env_int("ES_MAX_LAG_MINUTES", 30)
 
 DB_HOST = os.environ.get("DB_HOST", "db")
@@ -167,6 +170,9 @@ def es_search(body: dict) -> dict:
     elif ES_BASIC_AUTH:
         user, _, password = ES_BASIC_AUTH.partition(":")
         auth = (user, password)
+    if CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET:
+        headers["CF-Access-Client-Id"] = CF_ACCESS_CLIENT_ID
+        headers["CF-Access-Client-Secret"] = CF_ACCESS_CLIENT_SECRET
     try:
         resp = httpx.post(f"{ES_URL}/{ES_INDEX}/_search", json=body, headers=headers, auth=auth, timeout=120)
     except httpx.HTTPError as e:
