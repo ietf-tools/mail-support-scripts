@@ -121,12 +121,12 @@ global-allowlist-sync --skip-redis       # skip rspamd trusted_senders sync
 
 ### client-jail
 
-Blocks spam networks on port 25. It reads hermes' inbound rspamd scans from Elasticsearch and writes networks that only send spam to the `client_blocks` table in the postfix database, which Postfix checks with `check_client_access` (container-postfix chart 1.6.0+, schema in its `sql/schema.sql`). Inbound scans are those from `ES_HOSTNAME` with no `rspamd_settings_id`.
+Blocks spam networks on port 25. It reads inbound rspamd scans from Elasticsearch and writes networks that only send spam to the `client_blocks` table in the postfix database, which Postfix checks with `check_client_access` (container-postfix chart 1.6.0+, schema in its `sql/schema.sql`). Inbound scans are those from `ES_HOSTNAME` with no `rspamd_settings_id`.
 
 | Rule | Unit | Fires over the last 24 h when | Action | TTL |
 |---|---|---|---|---|
-| R1 spam network | /24 (IPv4), /64 (IPv6) | ≥ 20 scans, ≥ 95% rejected, no `no action`, no ham signal, and ≥ 3 sender domains or ≥ 10 recipients | `550 Blocked for spam. …` | 7 days |
-| R2 leaking sprayer | /32 (IPv4), /64 (IPv6) | ≥ 5 scans, ≥ 5 recipients, ≥ 80% scored ≥ 6, at least one not rejected, no ham signal | `450 Blocked for spam. …` | 3 days |
+| R1 spam network | /24 (IPv4), /64 (IPv6) | ≥ 20 scans, ≥ 95% rejected, no `no action`, no ham signal, and ≥ 3 sender domains or ≥ 10 recipients | `R1_ACTION` (`550 …`) | 7 days |
+| R2 leaking sprayer | /32 (IPv4), /64 (IPv6) | ≥ 5 scans, ≥ 5 recipients, ≥ 80% scored ≥ 6, at least one not rejected, no ham signal | `R2_ACTION` (`450 …`) | 3 days |
 
 Ham signals are `JEV_HAM`, `BAYES_HAM`, `TRUSTED_ENVELOPE_FROM_AUTH`, `WHITELIST_SENDER_DOMAIN_AUTH`, `IP_WHITELIST` and `RCVD_IN_DNSWL_*`. A candidate is skipped when it is not a global address, overlaps a `client_block_exempt` network, sent ham in the last 30 days (by IP, /24 or /64), or is inside an active block. Rows whose source isn't `jail:*` are never changed. A network jailed before gets `times_blocked + 1` and a doubled TTL (up to 90 days). At most 25 new blocks per run and 1,000 active jail rows: R2 addresses (and an R1 network containing one) come first, then the busiest R1 networks.
 
@@ -147,9 +147,11 @@ Example values. It uses the same `postfix` role as dt-alias-sync, which owns the
 clientJail:
   enabled: true
   env:
-    ES_URL: https://heimdall-es.ietf.org
-    ES_HOSTNAME: mx-hermes
-    DB_HOST: db-email-rw
+    ES_URL: https://es.example.org
+    ES_HOSTNAME: mx
+    DB_HOST: db-rw
+    R1_ACTION: "550 Blocked for spam. https://example.org/contact/"
+    R2_ACTION: "450 Blocked for spam. https://example.org/contact/"
     DB_PORT: "5432"
     DB_NAME: postfix
   secrets:
@@ -166,12 +168,12 @@ clientJail:
 
 **Environment variables:**
 
-- `ES_URL` - Elasticsearch URL (default: `https://heimdall-es.ietf.org`)
+- `ES_URL` - Elasticsearch URL (default: `https://my-es`)
 - `ES_INDEX` - index pattern (default: `logs-*`)
-- `ES_HOSTNAME` - the Postfix `hostname` whose scans count (default: `mx-hermes`)
+- `ES_HOSTNAME` - the Postfix `hostname` whose scans count (default: `mx`)
 - `ES_API_KEY` - Elasticsearch API key (`ES_BASIC_AUTH`, `user:password`, is for running by hand)
 - `ES_MAX_LAG_MINUTES` - newest scan may be at most this old (default: 30)
-- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db-email-rw`, database `postfix`)
+- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db`, database `postfix`)
 - `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt
 - Thresholds: `R1_MIN_SCANS`, `R1_MIN_REJECT_SHARE`, `R1_MIN_SENDER_DOMAINS`, `R1_MIN_RECIPIENTS`, `R1_ACTION`, `R1_TTL_DAYS`, `R2_MIN_SCANS`, `R2_MIN_RECIPIENTS`, `R2_MIN_SCORE`, `R2_MIN_HIGH_SHARE`, `R2_ACTION`, `R2_TTL_DAYS`, `MAX_TTL_DAYS`, `WINDOW_HOURS`, `CLEAN_DAYS`
 - Caps and housekeeping: `MAX_NEW_PER_RUN` (25), `MAX_ACTIVE_JAIL` (1000), `PRUNE_DAYS` (180), `SPF_REFRESH_HOURS` (24)
