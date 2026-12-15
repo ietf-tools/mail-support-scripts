@@ -36,6 +36,17 @@ listsPostconfirmSync:
   secrets: []
   envFrom: []
 
+# Blocks spam networks on port 25 (client_blocks in the postfix database) from
+# rspamd scan history in Elasticsearch. Off by default; the mode (off, dry-run,
+# enforce) is read from client_jail_state, not from here.
+clientJail:
+  enabled: false
+  schedule: "*/15 * * * *"
+  args: []
+  env: {}
+  secrets: []
+  envFrom: []
+
 serviceAccount:
   create: true
   name: ""
