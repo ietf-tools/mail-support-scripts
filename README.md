@@ -172,6 +172,7 @@ clientJail:
 - `ES_INDEX` - index pattern (default: `logs-*`)
 - `ES_HOSTNAME` - the Postfix `hostname` whose scans count (default: `mx`)
 - `ES_API_KEY` - Elasticsearch API key (`ES_BASIC_AUTH`, `user:password`, is for running by hand)
+- `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` - Cloudflare Access service token for `ES_URL` (optional)
 - `ES_MAX_LAG_MINUTES` - newest scan may be at most this old (default: 30)
 - `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db`, database `postfix`)
 - `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt
