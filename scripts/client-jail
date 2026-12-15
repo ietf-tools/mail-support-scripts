@@ -6,7 +6,7 @@
 """
 Block spam networks on port 25 from rspamd scan history ("client jail").
 
-Reads hermes' inbound rspamd scans from Elasticsearch, finds networks that
+Reads inbound rspamd scans from Elasticsearch, finds networks that
 only send spam, and writes them to the postfix database's client_blocks table,
 which Postfix checks with check_client_access (container-postfix 1.6.0+).
 
@@ -76,15 +76,15 @@ def env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
-ES_URL = os.environ.get("ES_URL", "https://heimdall-es.ietf.org").rstrip("/")
+ES_URL = os.environ.get("ES_URL", "https://my-es").rstrip("/")
 ES_INDEX = os.environ.get("ES_INDEX", "logs-*")
-ES_HOSTNAME = os.environ.get("ES_HOSTNAME", "mx-hermes")
+ES_HOSTNAME = os.environ.get("ES_HOSTNAME", "mx")
 ES_API_KEY = os.environ.get("ES_API_KEY")
 # "user:password", for running by hand only; production uses ES_API_KEY
 ES_BASIC_AUTH = os.environ.get("ES_BASIC_AUTH")
 ES_MAX_LAG_MINUTES = env_int("ES_MAX_LAG_MINUTES", 30)
 
-DB_HOST = os.environ.get("DB_HOST", "db-email-rw")
+DB_HOST = os.environ.get("DB_HOST", "db")
 DB_PORT = os.environ.get("DB_PORT", "5432")
 DB_NAME = os.environ.get("DB_NAME", "postfix")
 DB_USER = os.environ.get("DB_USER")
@@ -97,14 +97,14 @@ R1_MIN_SCANS = env_int("R1_MIN_SCANS", 20)
 R1_MIN_REJECT_SHARE = env_float("R1_MIN_REJECT_SHARE", 0.95)
 R1_MIN_SENDER_DOMAINS = env_int("R1_MIN_SENDER_DOMAINS", 3)
 R1_MIN_RECIPIENTS = env_int("R1_MIN_RECIPIENTS", 10)
-R1_ACTION = os.environ.get("R1_ACTION", "550 Blocked for spam. http://www.ietf.org/contact/")
+R1_ACTION = os.environ.get("R1_ACTION", "550 Blocked for spam. http://mydomain/contact/")
 R1_TTL_DAYS = env_float("R1_TTL_DAYS", 7)
 
 R2_MIN_SCANS = env_int("R2_MIN_SCANS", 5)
 R2_MIN_RECIPIENTS = env_int("R2_MIN_RECIPIENTS", 5)
 R2_MIN_SCORE = env_float("R2_MIN_SCORE", 6)
 R2_MIN_HIGH_SHARE = env_float("R2_MIN_HIGH_SHARE", 0.80)
-R2_ACTION = os.environ.get("R2_ACTION", "450 Blocked for spam. http://www.ietf.org/contact/")
+R2_ACTION = os.environ.get("R2_ACTION", "450 Blocked for spam. http://mydomain/contact/")
 R2_TTL_DAYS = env_float("R2_TTL_DAYS", 3)
 
 MAX_TTL_DAYS = env_float("MAX_TTL_DAYS", 90)
