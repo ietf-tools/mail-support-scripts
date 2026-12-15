@@ -118,3 +118,60 @@ global-allowlist-sync --skip-redis       # skip rspamd trusted_senders sync
 - `POSTCONFIRM_DB_HOST`, `POSTCONFIRM_DB_PORT`, `POSTCONFIRM_DB_NAME`, `POSTCONFIRM_DB_USER`, `POSTCONFIRM_DB_PASS` - Postconfirm database connection
 - `TRUSTED_SENDERS_REDIS_URL` - rspamd Redis/Valkey URL (default: `redis://rspamd-valkey:6379/0`)
 - `TRUSTED_SENDERS_REDIS_KEY` - Redis hash rspamd reads trusted senders from (default: `trusted_senders`)
+
+### client-jail
+
+Blocks spam networks on port 25. It reads hermes' inbound rspamd scans from Elasticsearch and writes networks that only send spam to the `client_blocks` table in the postfix database, which Postfix checks with `check_client_access` (container-postfix chart 1.6.0+, schema in its `sql/schema.sql`). Inbound scans are those from `ES_HOSTNAME` with no `rspamd_settings_id`.
+
+| Rule | Unit | Fires over the last 24 h when | Action | TTL |
+|---|---|---|---|---|
+| R1 spam network | /24 (IPv4), /64 (IPv6) | ≥ 20 scans, ≥ 95% rejected, no `no action`, no ham signal, and ≥ 3 sender domains or ≥ 10 recipients | `550 Blocked for spam. …` | 7 days |
+| R2 leaking sprayer | /32 (IPv4), /64 (IPv6) | ≥ 5 scans, ≥ 5 recipients, ≥ 80% scored ≥ 6, at least one not rejected, no ham signal | `450 Blocked for spam. …` | 3 days |
+
+Ham signals are `JEV_HAM`, `BAYES_HAM`, `TRUSTED_ENVELOPE_FROM_AUTH`, `WHITELIST_SENDER_DOMAIN_AUTH`, `IP_WHITELIST` and `RCVD_IN_DNSWL_*`. A candidate is skipped when it is not a global address, overlaps a `client_block_exempt` network, sent ham in the last 30 days (by IP, /24 or /64), or is inside an active block. Rows whose source isn't `jail:*` are never changed. A network jailed before gets `times_blocked + 1` and a doubled TTL (up to 90 days). At most 25 new blocks per run and 1,000 active jail rows: R2 addresses (and an R1 network containing one) come first, then the busiest R1 networks.
+
+The mode is the `mode` column of `client_jail_state`: `off` records the run and stops, `dry-run` decides and logs without writing blocks, `enforce` writes them. Each run records its result there (`last_run_ok`, `last_error` such as `es_stale`, `es_error` or `cap_reached`, `last_added`, `last_would_add`). It stops with `es_stale` when the newest scan in Elasticsearch is more than 30 minutes old. Once a day it refreshes the SPF ranges of `SPF_DOMAINS` in `client_block_exempt` (source `spf:<domain>`). Jail rows that expired more than 180 days ago are deleted.
+
+Each decision is one JSON line on stdout (`block`, `extend`, `would_block`, `would_extend`, `skip:<why>`, `spf`), followed by a `run` summary.
+
+```bash
+client-jail                          # one run, as client_jail_state.mode says
+client-jail --dry-run                # decide and log only; no database writes at all
+client-jail --end 2026-12-14T19:00Z  # evaluate a past 24 h window (implies --dry-run)
+client-jail --refresh-spf            # refresh the SPF exemptions now
+```
+
+Example values. It uses the same `postfix` role as dt-alias-sync, which owns the client_blocks tables; a separate role would need `SELECT, INSERT, UPDATE, DELETE` on `client_blocks` and `client_block_exempt`, `SELECT, UPDATE` on `client_jail_state` and `USAGE` on `client_blocks_id_seq`. The Elasticsearch API key needs `read` on `logs-*`:
+
+```yaml
+clientJail:
+  enabled: true
+  env:
+    ES_URL: https://heimdall-es.ietf.org
+    ES_HOSTNAME: mx-hermes
+    DB_HOST: db-email-rw
+    DB_PORT: "5432"
+    DB_NAME: postfix
+  secrets:
+    - name: ES_API_KEY
+      secretName: client-jail
+      key: ES_API_KEY
+    - name: DB_USER
+      secretName: mail-support-scripts-env
+      key: POSTFIX_DB_USER
+    - name: DB_PASS
+      secretName: mail-support-scripts-env
+      key: POSTFIX_DB_PASS
+```
+
+**Environment variables:**
+
+- `ES_URL` - Elasticsearch URL (default: `https://heimdall-es.ietf.org`)
+- `ES_INDEX` - index pattern (default: `logs-*`)
+- `ES_HOSTNAME` - the Postfix `hostname` whose scans count (default: `mx-hermes`)
+- `ES_API_KEY` - Elasticsearch API key (`ES_BASIC_AUTH`, `user:password`, is for running by hand)
+- `ES_MAX_LAG_MINUTES` - newest scan may be at most this old (default: 30)
+- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db-email-rw`, database `postfix`)
+- `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt
+- Thresholds: `R1_MIN_SCANS`, `R1_MIN_REJECT_SHARE`, `R1_MIN_SENDER_DOMAINS`, `R1_MIN_RECIPIENTS`, `R1_ACTION`, `R1_TTL_DAYS`, `R2_MIN_SCANS`, `R2_MIN_RECIPIENTS`, `R2_MIN_SCORE`, `R2_MIN_HIGH_SHARE`, `R2_ACTION`, `R2_TTL_DAYS`, `MAX_TTL_DAYS`, `WINDOW_HOURS`, `CLEAN_DAYS`
+- Caps and housekeeping: `MAX_NEW_PER_RUN` (25), `MAX_ACTIVE_JAIL` (1000), `PRUNE_DAYS` (180), `SPF_REFRESH_HOURS` (24)

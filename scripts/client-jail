@@ -1,0 +1,717 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["httpx", "psycopg[binary]", "dnspython"]
+# ///
+"""
+Block spam networks on port 25 from rspamd scan history ("client jail").
+
+Reads hermes' inbound rspamd scans from Elasticsearch, finds networks that
+only send spam, and writes them to the postfix database's client_blocks table,
+which Postfix checks with check_client_access (container-postfix 1.6.0+).
+
+Each run:
+ 1. Reads the mode from client_jail_state: off (record the run and stop),
+    dry-run (decide, log, write nothing to client_blocks) or enforce.
+ 2. Stops with last_error = es_stale if the newest scan in Elasticsearch is
+    older than ES_MAX_LAG_MINUTES, so it never acts on a partial window.
+ 3. Once a day, refreshes the SPF ranges of big shared senders in
+    client_block_exempt (source spf:<domain>).
+ 4. Loads "clean" history: client IPs, /24s (IPv4) and /64s (IPv6) that sent
+    an inbound scan with no action and a ham signal in the last 30 days.
+ 5. Evaluates the rules over the last 24 hours:
+      R1 spam network: /24 (v4) or /64 (v6), >= 20 scans, >= 95% rejected,
+         no "no action", no ham signal, and >= 3 sender domains or
+         >= 10 recipients. 550, 7 days.
+      R2 leaking sprayer: /32 (v4) or /64 (v6), >= 5 scans, >= 5 recipients,
+         >= 80% scored >= 6, at least one not rejected, no ham signal.
+         450, 3 days.
+ 6. Skips candidates that are not global, overlap an exemption, are clean, or
+    are already covered by an equal or wider active block. Rows whose source
+    is not jail:* (manual blocks) are never changed.
+ 7. Inserts new blocks. A network jailed before gets times_blocked + 1 and a
+    doubled TTL (capped at 90 days); an active jail row is only extended.
+    At most MAX_NEW_PER_RUN new blocks per run and MAX_ACTIVE_JAIL active
+    jail rows; over a cap the busiest networks go first and last_error is
+    cap_reached.
+ 8. Prints one JSON line per decision (block, extend, would_block,
+    would_extend, skip:<why>) and one run summary to stdout.
+ 9. Records the run in client_jail_state and deletes jail rows that expired
+    more than 180 days ago.
+
+Inbound scans are those from ES_HOSTNAME with no rspamd_settings_id
+(list_bounces, authenticated_submission and dmarc_reports scans have one).
+
+Usage:
+    ./client-jail                         # one run, as the mode in the database says
+    ./client-jail --dry-run               # decide and log only, write nothing at all
+    ./client-jail --end 2026-12-14T19:00Z # evaluate a past 24 h window (implies --dry-run)
+    ./client-jail --refresh-spf           # refresh the SPF exemptions now
+    ./client-jail --verbose
+"""
+
+import argparse
+import ipaddress
+import json
+import logging
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import dns.exception
+import dns.resolver
+import httpx
+import psycopg
+from psycopg.types.json import Jsonb
+
+
+def env_int(name: str, default: int) -> int:
+    return int(os.environ.get(name, default))
+
+
+def env_float(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
+ES_URL = os.environ.get("ES_URL", "https://heimdall-es.ietf.org").rstrip("/")
+ES_INDEX = os.environ.get("ES_INDEX", "logs-*")
+ES_HOSTNAME = os.environ.get("ES_HOSTNAME", "mx-hermes")
+ES_API_KEY = os.environ.get("ES_API_KEY")
+# "user:password", for running by hand only; production uses ES_API_KEY
+ES_BASIC_AUTH = os.environ.get("ES_BASIC_AUTH")
+ES_MAX_LAG_MINUTES = env_int("ES_MAX_LAG_MINUTES", 30)
+
+DB_HOST = os.environ.get("DB_HOST", "db-email-rw")
+DB_PORT = os.environ.get("DB_PORT", "5432")
+DB_NAME = os.environ.get("DB_NAME", "postfix")
+DB_USER = os.environ.get("DB_USER")
+DB_PASS = os.environ.get("DB_PASS")
+
+WINDOW_HOURS = env_int("WINDOW_HOURS", 24)
+CLEAN_DAYS = env_int("CLEAN_DAYS", 30)
+
+R1_MIN_SCANS = env_int("R1_MIN_SCANS", 20)
+R1_MIN_REJECT_SHARE = env_float("R1_MIN_REJECT_SHARE", 0.95)
+R1_MIN_SENDER_DOMAINS = env_int("R1_MIN_SENDER_DOMAINS", 3)
+R1_MIN_RECIPIENTS = env_int("R1_MIN_RECIPIENTS", 10)
+R1_ACTION = os.environ.get("R1_ACTION", "550 Blocked for spam. http://www.ietf.org/contact/")
+R1_TTL_DAYS = env_float("R1_TTL_DAYS", 7)
+
+R2_MIN_SCANS = env_int("R2_MIN_SCANS", 5)
+R2_MIN_RECIPIENTS = env_int("R2_MIN_RECIPIENTS", 5)
+R2_MIN_SCORE = env_float("R2_MIN_SCORE", 6)
+R2_MIN_HIGH_SHARE = env_float("R2_MIN_HIGH_SHARE", 0.80)
+R2_ACTION = os.environ.get("R2_ACTION", "450 Blocked for spam. http://www.ietf.org/contact/")
+R2_TTL_DAYS = env_float("R2_TTL_DAYS", 3)
+
+MAX_TTL_DAYS = env_float("MAX_TTL_DAYS", 90)
+MAX_NEW_PER_RUN = env_int("MAX_NEW_PER_RUN", 25)
+MAX_ACTIVE_JAIL = env_int("MAX_ACTIVE_JAIL", 1000)
+PRUNE_DAYS = env_int("PRUNE_DAYS", 180)
+SPF_REFRESH_HOURS = env_int("SPF_REFRESH_HOURS", 24)
+
+SPF_DOMAINS = [
+    d.strip()
+    for d in os.environ.get(
+        "SPF_DOMAINS",
+        "_spf.google.com,spf.protection.outlook.com,amazonses.com,sendgrid.net,mailgun.org,"
+        "relay.mailchannels.net,_spf.salesforce.com,servers.mcsv.net,_spf.perfora.net,_spf.kundenserver.de,"
+        "gmx.net,icloud.com,zoho.com,fastmail.com",
+    ).split(",")
+    if d.strip()
+]
+
+HAM_SYMBOLS = ["JEV_HAM", "BAYES_HAM", "TRUSTED_ENVELOPE_FROM_AUTH", "WHITELIST_SENDER_DOMAIN_AUTH", "IP_WHITELIST"]
+HAM_SYMBOL_PREFIX = "RCVD_IN_DNSWL_"
+
+# any constant works; it keeps two runs from writing at the same time
+ADVISORY_LOCK_KEY = 0x636A61696C  # "cjail"
+
+logger = logging.getLogger("client-jail")
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def iso(ts: datetime) -> str:
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def emit(event: str, **fields) -> None:
+    """One JSON line per decision on stdout: the review material in dry-run."""
+    record = {"ts": iso(datetime.now(timezone.utc)), "event": event}
+    for k, v in fields.items():
+        if isinstance(v, datetime):
+            v = iso(v)
+        elif isinstance(v, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            v = str(v)
+        record[k] = v
+    print(json.dumps(record, sort_keys=False), flush=True)
+
+
+# --------------------------------------------------------------------------
+# Elasticsearch
+# --------------------------------------------------------------------------
+
+class ESError(Exception):
+    pass
+
+
+def es_search(body: dict) -> dict:
+    headers = {"Content-Type": "application/json"}
+    auth = None
+    if ES_API_KEY:
+        headers["Authorization"] = f"ApiKey {ES_API_KEY}"
+    elif ES_BASIC_AUTH:
+        user, _, password = ES_BASIC_AUTH.partition(":")
+        auth = (user, password)
+    try:
+        resp = httpx.post(f"{ES_URL}/{ES_INDEX}/_search", json=body, headers=headers, auth=auth, timeout=120)
+    except httpx.HTTPError as e:
+        raise ESError(f"{type(e).__name__} talking to {ES_URL}") from None
+    if resp.status_code != 200:
+        raise ESError(f"HTTP {resp.status_code} from {ES_URL}: {resp.text[:300]}")
+    data = resp.json()
+    if data.get("_shards", {}).get("failed"):
+        raise ESError(f"{data['_shards']['failed']} shard(s) failed")
+    return data
+
+
+V4_ONLY = {"term": {"postfix_client_ip": "0.0.0.0/0"}}
+HAM = {
+    "bool": {
+        "should": [
+            {"terms": {"rspamd_symbol_names": HAM_SYMBOLS}},
+            {"prefix": {"rspamd_symbol_names": HAM_SYMBOL_PREFIX}},
+        ],
+        "minimum_should_match": 1,
+    }
+}
+
+
+def inbound_query(start: datetime, end: datetime, filters=(), must_not=()) -> dict:
+    return {
+        "bool": {
+            "filter": [
+                {"range": {"@timestamp": {"gte": iso(start), "lt": iso(end)}}},
+                {"term": {"hostname": ES_HOSTNAME}},
+                {"exists": {"field": "rspamd_action"}},
+                {"exists": {"field": "postfix_client_ip"}},
+                *filters,
+            ],
+            "must_not": [{"exists": {"field": "rspamd_settings_id"}}, *must_not],
+        }
+    }
+
+
+def newest_scan(now: datetime) -> Optional[datetime]:
+    """The newest scan of any kind from ES_HOSTNAME: how far behind the log pipeline is."""
+    body = {
+        "size": 0,
+        "query": {"bool": {"filter": [
+            {"range": {"@timestamp": {"gte": iso(now - timedelta(hours=6))}}},
+            {"term": {"hostname": ES_HOSTNAME}},
+            {"exists": {"field": "rspamd_action"}},
+        ]}},
+        "aggs": {"newest": {"max": {"field": "@timestamp"}}},
+    }
+    value = es_search(body)["aggregations"]["newest"].get("value")
+    return datetime.fromtimestamp(value / 1000, timezone.utc) if value else None
+
+
+@dataclass
+class Stats:
+    scans: int
+    reject: int
+    no_action: int
+    ham: int
+    high: int
+    sender_domains: int
+    recipients: int
+    client_ips: int
+
+    @property
+    def not_rejected(self) -> int:
+        return self.scans - self.reject
+
+    def as_dict(self) -> dict:
+        return {
+            "scans": self.scans, "reject": self.reject, "no_action": self.no_action, "ham": self.ham,
+            "scored_high": self.high, "sender_domains": self.sender_domains,
+            "recipients": self.recipients, "client_ips": self.client_ips,
+        }
+
+
+STATS_AGGS = {
+    "reject": {"filter": {"term": {"rspamd_action": "reject"}}},
+    "no_action": {"filter": {"term": {"rspamd_action": "no action"}}},
+    "ham": {"filter": HAM},
+    "high": {"filter": {"range": {"rspamd_score": {"gte": R2_MIN_SCORE}}}},
+    "domains": {"cardinality": {"field": "postfix_from_domain"}},
+    "rcpts": {"cardinality": {"field": "postfix_to"}},
+    "ips": {"cardinality": {"field": "postfix_client_ip"}},
+}
+
+
+def network_stats(start: datetime, end: datetime, ipv6: bool, prefix: int, min_scans: int) -> dict[IPNetwork, Stats]:
+    """Inbound scan statistics per network of the given prefix length."""
+    body = {
+        "size": 0,
+        "query": inbound_query(start, end, filters=[] if ipv6 else [V4_ONLY], must_not=[V4_ONLY] if ipv6 else []),
+        "aggs": {
+            "net": {
+                "ip_prefix": {"field": "postfix_client_ip", "prefix_length": prefix, "is_ipv6": ipv6,
+                              "min_doc_count": min_scans},
+                "aggs": STATS_AGGS,
+            }
+        },
+    }
+    out = {}
+    for b in es_search(body)["aggregations"]["net"]["buckets"]:
+        net = ipaddress.ip_network(f"{b['key']}/{b['prefix_length']}", strict=False)
+        out[net] = Stats(
+            scans=b["doc_count"], reject=b["reject"]["doc_count"], no_action=b["no_action"]["doc_count"],
+            ham=b["ham"]["doc_count"], high=b["high"]["doc_count"], sender_domains=b["domains"]["value"],
+            recipients=b["rcpts"]["value"], client_ips=b["ips"]["value"],
+        )
+    return out
+
+
+@dataclass
+class Clean:
+    ips: set = field(default_factory=set)
+    nets: set = field(default_factory=set)  # /24 (v4) and /64 (v6)
+
+
+def unit_of(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> IPNetwork:
+    return ipaddress.ip_network(f"{ip}/{24 if ip.version == 4 else 64}", strict=False)
+
+
+def load_clean(end: datetime) -> Clean:
+    """Client IPs that sent ham (no action plus a ham signal) in the last CLEAN_DAYS days."""
+    clean = Clean()
+    after = None
+    while True:
+        composite = {"size": 1000, "sources": [{"ip": {"terms": {"field": "postfix_client_ip"}}}]}
+        if after:
+            composite["after"] = after
+        body = {
+            "size": 0,
+            "query": inbound_query(end - timedelta(days=CLEAN_DAYS), end,
+                                   filters=[{"term": {"rspamd_action": "no action"}}, HAM]),
+            "aggs": {"ips": {"composite": composite}},
+        }
+        agg = es_search(body)["aggregations"]["ips"]
+        for b in agg["buckets"]:
+            ip = ipaddress.ip_address(b["key"]["ip"])
+            clean.ips.add(ip)
+            clean.nets.add(unit_of(ip))
+        after = agg.get("after_key")
+        if not agg["buckets"] or not after:
+            return clean
+
+
+# --------------------------------------------------------------------------
+# Rules
+# --------------------------------------------------------------------------
+
+@dataclass
+class Candidate:
+    rule: str
+    network: IPNetwork
+    stats: Stats
+
+    @property
+    def action(self) -> str:
+        return R1_ACTION if self.rule == "R1" else R2_ACTION
+
+    @property
+    def base_ttl(self) -> timedelta:
+        return timedelta(days=R1_TTL_DAYS if self.rule == "R1" else R2_TTL_DAYS)
+
+    def reason(self) -> str:
+        s = self.stats
+        return (f"{self.rule}: {s.scans} inbound scans in {WINDOW_HOURS}h, {s.reject} rejected, "
+                f"{s.not_rejected} not, {s.sender_domains} sender domains, {s.recipients} recipients")
+
+
+def r1_fires(s: Stats) -> bool:
+    return (
+        s.scans >= R1_MIN_SCANS
+        and s.reject >= R1_MIN_REJECT_SHARE * s.scans
+        and s.no_action == 0
+        and s.ham == 0
+        and (s.sender_domains >= R1_MIN_SENDER_DOMAINS or s.recipients >= R1_MIN_RECIPIENTS)
+    )
+
+
+def r2_fires(s: Stats) -> bool:
+    return (
+        s.scans >= R2_MIN_SCANS
+        and s.recipients >= R2_MIN_RECIPIENTS
+        and s.high >= R2_MIN_HIGH_SHARE * s.scans
+        and s.not_rejected >= 1
+        and s.ham == 0
+    )
+
+
+def evaluate(end: datetime) -> list[Candidate]:
+    start = end - timedelta(hours=WINDOW_HOURS)
+    r1, r2 = [], []
+    for ipv6, prefix in ((False, 24), (True, 64)):
+        for net, s in network_stats(start, end, ipv6, prefix, R1_MIN_SCANS).items():
+            if r1_fires(s):
+                r1.append(Candidate("R1", net, s))
+    for ipv6, prefix in ((False, 32), (True, 64)):
+        for net, s in network_stats(start, end, ipv6, prefix, R2_MIN_SCANS).items():
+            if r2_fires(s):
+                r2.append(Candidate("R2", net, s))
+    return order_for_caps(r1, r2)
+
+
+def order_for_caps(r1: list[Candidate], r2: list[Candidate]) -> list[Candidate]:
+    """The order candidates are taken in, which decides what the caps keep.
+
+    R2 protects people (it catches spam that got through), so R2 networks come
+    first, each preceded by any R1 network that contains it: the wider block
+    goes in and the R2 address is then skipped as covered. The remaining R1
+    networks follow. Within each group the busiest networks go first.
+    """
+    by_scans = lambda c: -c.stats.scans  # noqa: E731
+    r1, r2 = sorted(r1, key=by_scans), sorted(r2, key=by_scans)
+
+    def container(c: Candidate) -> Optional[Candidate]:
+        return next((w for w in r1 if w.network.version == c.network.version
+                     and c.network.subnet_of(w.network)), None)
+
+    ordered: list[Candidate] = []
+    taken: set[int] = set()
+    for c in r2:
+        w = container(c)
+        if w is not None and id(w) not in taken:
+            ordered.append(w)
+            taken.add(id(w))
+        ordered.append(c)
+    ordered += [c for c in r1 if id(c) not in taken]
+    return ordered
+
+
+# --------------------------------------------------------------------------
+# SPF exemptions
+# --------------------------------------------------------------------------
+
+def spf_networks(domain: str, resolver: dns.resolver.Resolver, budget: list[int]) -> set[IPNetwork]:
+    """ip4/ip6 ranges an SPF record passes, following include: and redirect=."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError("too many SPF lookups")
+    record = None
+    for rr in resolver.resolve(domain, "TXT"):
+        txt = b"".join(rr.strings).decode(errors="replace")
+        if txt.lower().startswith("v=spf1"):
+            record = txt
+            break
+    if record is None:
+        raise ValueError(f"no SPF record at {domain}")
+    nets: set[IPNetwork] = set()
+    for term in record.split()[1:]:
+        if term.lower().startswith("redirect="):
+            nets |= spf_networks(term.split("=", 1)[1], resolver, budget)
+            continue
+        if term[0] in "-~?":
+            continue  # only ranges the record passes
+        term = term.lstrip("+")
+        mech, _, value = term.partition(":")
+        mech = mech.lower()
+        if mech in ("ip4", "ip6") and value:
+            nets.add(ipaddress.ip_network(value, strict=False))
+        elif mech == "a" or mech.startswith("a/"):
+            # a, a:host, a/len, a:host/len: the host's own addresses
+            host, _, plen = (value or domain).partition("/")
+            if mech.startswith("a/"):
+                plen = mech[2:]
+            for rdtype, maxlen in (("A", 32), ("AAAA", 128)):
+                budget[0] -= 1
+                try:
+                    answers = resolver.resolve(host, rdtype)
+                except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+                    continue
+                for a in answers:
+                    length = int(plen) if plen and rdtype == "A" else maxlen
+                    nets.add(ipaddress.ip_network(f"{a.address}/{length}", strict=False))
+        elif mech == "include" and value:
+            nets |= spf_networks(value, resolver, budget)
+    return nets
+
+
+def refresh_spf(conn: psycopg.Connection, write: bool, force: bool) -> set[IPNetwork]:
+    """Returns the ranges resolved now (empty when the refresh is not due)."""
+    resolved: set[IPNetwork] = set()
+    if not force:
+        last = conn.execute(
+            "SELECT max(updated) FROM client_block_exempt WHERE source LIKE 'spf:%%'").fetchone()[0]
+        if last and last > datetime.now(timezone.utc) - timedelta(hours=SPF_REFRESH_HOURS):
+            logger.debug("SPF exemptions refreshed at %s; not due", last)
+            return resolved
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = 10
+    for domain in SPF_DOMAINS:
+        source = f"spf:{domain}"[:50]
+        try:
+            nets = spf_networks(domain, resolver, [40])
+        except (dns.exception.DNSException, ValueError) as e:
+            logger.warning("SPF %s: %s; keeping its old ranges", domain, e)
+            emit("spf_error", domain=domain, error=str(e))
+            continue
+        resolved |= nets
+        old = {r[0] for r in conn.execute(
+            "SELECT network FROM client_block_exempt WHERE source = %s", (source,))}
+        added, dropped = nets - old, old - nets
+        emit("spf", domain=domain, ranges=len(nets), added=len(added), dropped=len(dropped), write=write)
+        if not write:
+            continue
+        with conn.transaction():
+            for net in nets:
+                # a network another source already exempts stays as it is
+                conn.execute(
+                    """INSERT INTO client_block_exempt (network, reason, source) VALUES (%s, %s, %s)
+                       ON CONFLICT (network) DO UPDATE SET updated = now()
+                       WHERE client_block_exempt.source = EXCLUDED.source""",
+                    (net, f"SPF {domain}", source))
+            if dropped:
+                conn.execute("DELETE FROM client_block_exempt WHERE source = %s AND network = ANY(%s)",
+                             (source, list(dropped)))
+    return resolved
+
+
+# --------------------------------------------------------------------------
+# Decisions
+# --------------------------------------------------------------------------
+
+@dataclass
+class Row:
+    id: int
+    network: IPNetwork
+    action: str
+    source: str
+    expires: Optional[datetime]
+    times_blocked: int
+
+    def active(self, now: datetime) -> bool:
+        return self.expires is None or self.expires > now
+
+    @property
+    def jail(self) -> bool:
+        return self.source.startswith("jail:")
+
+
+def ttl_for(c: Candidate, times_blocked: int) -> timedelta:
+    return min(c.base_ttl * (2 ** (times_blocked - 1)), timedelta(days=MAX_TTL_DAYS))
+
+
+@dataclass
+class Outcome:
+    added: int = 0
+    extended: int = 0
+    skipped: dict = field(default_factory=dict)
+    cap_reached: bool = False
+
+
+def decide(conn: psycopg.Connection, candidates: list[Candidate], clean: Clean, write: bool,
+           now: datetime, window_end: datetime, extra_exempt: set[IPNetwork]) -> Outcome:
+    out = Outcome()
+    exempt = {r[0] for r in conn.execute("SELECT network FROM client_block_exempt")} | extra_exempt
+    rows = [Row(*r) for r in conn.execute(
+        "SELECT id, network, action, source, expires, times_blocked FROM client_blocks")]
+    by_net = {r.network: r for r in rows}
+    active = [r for r in rows if r.active(now)]
+    active_jail = sum(1 for r in active if r.jail)
+    verb = "" if write else "would_"
+
+    def skip(c: Candidate, why: str, **extra):
+        out.skipped[why] = out.skipped.get(why, 0) + 1
+        emit(f"skip:{why}", rule=c.rule, network=c.network, **c.stats.as_dict(), **extra)
+
+    for c in candidates:
+        net = c.network
+        if not net.is_global:
+            skip(c, "not_global")
+            continue
+        hit = next((e for e in exempt if e.version == net.version and e.overlaps(net)), None)
+        if hit:
+            skip(c, "exempt", by=str(hit))
+            continue
+        if net.prefixlen == net.max_prefixlen:
+            is_clean = net.network_address in clean.ips or unit_of(net.network_address) in clean.nets
+        else:
+            is_clean = any(n.version == net.version and n.overlaps(net) for n in clean.nets)
+        if is_clean:
+            skip(c, "clean")
+            continue
+        wider = next((r for r in active if r.network.version == net.version and r.network != net
+                      and net.subnet_of(r.network)), None)
+        if wider:
+            skip(c, "covered", by=str(wider.network), by_source=wider.source)
+            continue
+
+        same = by_net.get(net)
+        evidence = {"rule": c.rule, "window_end": iso(window_end), "window_hours": WINDOW_HOURS,
+                    **c.stats.as_dict()}
+
+        if same and not same.jail:
+            skip(c, "manual", source=same.source)
+            continue
+
+        if same and same.active(now):
+            new_expires = now + ttl_for(c, same.times_blocked)
+            # a network that keeps firing stays blocked; skip gains of under an hour so
+            # a run every 15 minutes doesn't rewrite every row
+            if same.expires is not None and new_expires < same.expires + timedelta(hours=1):
+                skip(c, "already_blocked", expires=same.expires)
+                continue
+            out.extended += 1
+            emit(f"{verb}extend", rule=c.rule, network=net, action=same.action, expires=new_expires,
+                 times_blocked=same.times_blocked, **c.stats.as_dict())
+            if write:
+                conn.execute(
+                    "UPDATE client_blocks SET expires = %s, evidence = %s, updated = now() WHERE id = %s",
+                    (new_expires, Jsonb(evidence), same.id))
+                same.expires = new_expires
+            continue
+
+        if out.added >= MAX_NEW_PER_RUN or active_jail >= MAX_ACTIVE_JAIL:
+            out.cap_reached = True
+            skip(c, "cap", added_this_run=out.added, active_jail=active_jail)
+            continue
+
+        times = same.times_blocked + 1 if same else 1
+        expires = now + ttl_for(c, times)
+        out.added += 1
+        active_jail += 1
+        emit(f"{verb}block", rule=c.rule, network=net, action=c.action, expires=expires,
+             times_blocked=times, **c.stats.as_dict())
+        if write:
+            if same:
+                conn.execute(
+                    """UPDATE client_blocks SET action = %s, reason = %s, source = %s, evidence = %s,
+                              expires = %s, times_blocked = %s, updated = now() WHERE id = %s""",
+                    (c.action, c.reason(), f"jail:{c.rule}", Jsonb(evidence), expires, times, same.id))
+            else:
+                conn.execute(
+                    """INSERT INTO client_blocks (network, action, reason, source, evidence, expires, times_blocked)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                    (net, c.action, c.reason(), f"jail:{c.rule}", Jsonb(evidence), expires, times))
+        # later candidates (R2 inside an R1 network) see this block
+        row = Row(same.id if same else -1, net, c.action, f"jail:{c.rule}", expires, times)
+        by_net[net] = row
+        active.append(row)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Run
+# --------------------------------------------------------------------------
+
+def connect() -> psycopg.Connection:
+    # prepare_threshold=None: still works if DB_HOST is a PgBouncer pooler in transaction mode
+    return psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS,
+                           application_name="client-jail", prepare_threshold=None, autocommit=True)
+
+
+def record(conn: psycopg.Connection, **fields) -> None:
+    cols = ", ".join(f"{k} = %s" for k in fields)
+    conn.execute(f"UPDATE client_jail_state SET {cols} WHERE id = 1", tuple(fields.values()))
+
+
+def parse_end(value: str) -> datetime:
+    ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Block spam networks on port 25 from rspamd scan history",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Decide and log only; write nothing to the database, not even the run state")
+    parser.add_argument("--end", type=parse_end,
+                        help="Evaluate the window ending at this time (ISO 8601, UTC); implies --dry-run")
+    parser.add_argument("--refresh-spf", action="store_true", help="Refresh the SPF exemptions now")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
+    args = parser.parse_args()
+
+    logging.basicConfig(format="%(levelname)s: %(message)s", stream=sys.stderr,
+                        level=logging.DEBUG if args.verbose else logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    started = time.monotonic()
+    now = datetime.now(timezone.utc)
+    end = args.end or now
+    no_writes = args.dry_run or args.end is not None
+
+    conn = connect()
+    mode = conn.execute("SELECT mode FROM client_jail_state WHERE id = 1").fetchone()[0]
+    write = mode == "enforce" and not no_writes
+    logger.info("mode %s%s; window ends %s", mode, " (no writes: --dry-run/--end)" if no_writes else "", iso(end))
+    if not no_writes:
+        record(conn, last_run_started=now)
+
+    def finish(error: Optional[str], ok: bool, added: int = 0, would_add: int = 0, **summary) -> None:
+        emit("run", mode=mode, write=write, window_end=end, error=error, added=added, would_add=would_add,
+             seconds=round(time.monotonic() - started, 1), **summary)
+        if not no_writes:
+            fields = dict(last_run_finished=datetime.now(timezone.utc), last_error=error,
+                          last_added=added, last_would_add=would_add)
+            if ok:
+                fields["last_run_ok"] = datetime.now(timezone.utc)
+            record(conn, **fields)
+
+    if mode == "off":
+        finish(None, ok=True)
+        return 0
+
+    try:
+        if args.end is None:
+            newest = newest_scan(now)
+            lag = (now - newest) if newest else None
+            if lag is None or lag > timedelta(minutes=ES_MAX_LAG_MINUTES):
+                logger.error("newest %s scan in Elasticsearch is %s old; not acting on a partial window",
+                             ES_HOSTNAME, lag)
+                finish("es_stale", ok=False, newest_scan=newest)
+                return 0
+
+        spf_ranges = refresh_spf(conn, write=not no_writes, force=args.refresh_spf)
+        clean = load_clean(end)
+        candidates = evaluate(end)
+        logger.info("%d clean IPs (%d networks); %d candidates (R1 %d, R2 %d)", len(clean.ips),
+                    len(clean.nets), len(candidates), sum(c.rule == "R1" for c in candidates),
+                    sum(c.rule == "R2" for c in candidates))
+    except ESError as e:
+        logger.error("Elasticsearch: %s", e)
+        finish("es_error", ok=False)
+        return 1
+
+    with conn.transaction():
+        if write and not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (ADVISORY_LOCK_KEY,)).fetchone()[0]:
+            logger.warning("another client-jail run holds the lock; stopping")
+            finish("locked", ok=False)
+            return 0
+        out = decide(conn, candidates, clean, write, now, end, spf_ranges)
+        pruned = 0
+        if write:
+            pruned = conn.execute(
+                "DELETE FROM client_blocks WHERE source LIKE 'jail:%%' AND expires < now() - make_interval(days => %s)",
+                (PRUNE_DAYS,)).rowcount
+
+    finish("cap_reached" if out.cap_reached else None, ok=True,
+           added=out.added if write else 0, would_add=0 if write else out.added,
+           extended=out.extended, skipped=out.skipped, candidates=len(candidates), pruned=pruned)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
