@@ -122,7 +122,17 @@ SPF_DOMAINS = [
         "SPF_DOMAINS",
         "_spf.google.com,spf.protection.outlook.com,amazonses.com,sendgrid.net,mailgun.org,"
         "relay.mailchannels.net,_spf.salesforce.com,servers.mcsv.net,_spf.perfora.net,_spf.kundenserver.de,"
-        "gmx.net,icloud.com,zoho.com,fastmail.com",
+        "gmx.net,icloud.com,zoho.com,fastmail.com,"
+        # email security gateways: their relays carry many organisations' mail,
+        # spam included. Proofpoint Enterprise and Cisco publish no shared ranges
+        # (per-customer records and SPF macros), so only Proofpoint Essentials is here.
+        "_netblocks.mimecast.com,"
+        "ppe-hosted.com,"
+        "spf.ess.barracudanetworks.com,spf.ess.uk.barracudanetworks.com,spf.ess.de.barracudanetworks.com,"
+        "spf.ess.ca.barracudanetworks.com,spf.ess.au.barracudanetworks.com,spf.ess.in.barracudanetworks.com,"
+        "spf.ess.jp.barracudanetworks.com,"
+        "_spf.prod.hydra.sophos.com,"
+        "tmes.trendmicro.com,tmes-in.trendmicro.com",
     ).split(",")
     if d.strip()
 ]

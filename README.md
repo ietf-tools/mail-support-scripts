@@ -175,6 +175,6 @@ clientJail:
 - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` - Cloudflare Access service token for `ES_URL` (optional)
 - `ES_MAX_LAG_MINUTES` - newest scan may be at most this old (default: 30)
 - `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db`, database `postfix`)
-- `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt
+- `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt. Setting it replaces the default list: big shared senders (Google, Microsoft, Amazon SES, SendGrid, Mailgun and others) and the email security gateways Mimecast, Proofpoint Essentials, Barracuda, Sophos and Trend Micro
 - Thresholds: `R1_MIN_SCANS`, `R1_MIN_REJECT_SHARE`, `R1_MIN_SENDER_DOMAINS`, `R1_MIN_RECIPIENTS`, `R1_ACTION`, `R1_TTL_DAYS`, `R2_MIN_SCANS`, `R2_MIN_RECIPIENTS`, `R2_MIN_SCORE`, `R2_MIN_HIGH_SHARE`, `R2_ACTION`, `R2_TTL_DAYS`, `MAX_TTL_DAYS`, `WINDOW_HOURS`, `CLEAN_DAYS`
 - Caps and housekeeping: `MAX_NEW_PER_RUN` (25), `MAX_ACTIVE_JAIL` (1000), `PRUNE_DAYS` (180), `SPF_REFRESH_HOURS` (24)
