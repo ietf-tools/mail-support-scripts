@@ -95,8 +95,8 @@ CF_ACCESS_CLIENT_ID = os.environ.get("CF_ACCESS_CLIENT_ID")
 CF_ACCESS_CLIENT_SECRET = os.environ.get("CF_ACCESS_CLIENT_SECRET")
 ES_MAX_LAG_MINUTES = env_int("ES_MAX_LAG_MINUTES", 30)
 
-# Logstash http input that takes JSON arrays of events (heimdall's
-# .../logstash, the vector sidecars' destination). Unset: stdout only.
+# Logstash http input that takes JSON arrays of events (as from vector's
+# http sink), e.g. https://logs.example.org/logstash. Unset: stdout only.
 LOG_URL = os.environ.get("LOG_URL", "").strip()
 # hostname field of the sent events; the scans' hostname by default
 LOG_HOSTNAME = os.environ.get("LOG_HOSTNAME") or ES_HOSTNAME
