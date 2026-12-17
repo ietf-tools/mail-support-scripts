@@ -35,9 +35,15 @@ Each run:
     jail rows; over a cap the busiest networks go first and last_error is
     cap_reached.
  8. Prints one JSON line per decision (block, extend, would_block,
-    would_extend, skip:<why>) and one run summary to stdout.
+    would_extend, skip:<why>) and one run summary to stdout. The summary also
+    counts the active blocks by source and the exemptions, as the CNPG
+    metrics do.
  9. Records the run in client_jail_state and deletes jail rows that expired
     more than 180 days ago.
+10. With LOG_URL set, sends the run's lines to that Logstash http input (the
+    one the mail charts' vector sidecars use), so the decisions and the run
+    summary can be searched in Elasticsearch next to the scans. Runs with
+    --dry-run or --end never send. A failed send is only a warning.
 
 Inbound scans are those from ES_HOSTNAME with no rspamd_settings_id
 (list_bounces, authenticated_submission and dmarc_reports scans have one).
@@ -51,12 +57,14 @@ Usage:
 """
 
 import argparse
+import gzip
 import ipaddress
 import json
 import logging
 import os
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -86,6 +94,14 @@ ES_BASIC_AUTH = os.environ.get("ES_BASIC_AUTH")
 CF_ACCESS_CLIENT_ID = os.environ.get("CF_ACCESS_CLIENT_ID")
 CF_ACCESS_CLIENT_SECRET = os.environ.get("CF_ACCESS_CLIENT_SECRET")
 ES_MAX_LAG_MINUTES = env_int("ES_MAX_LAG_MINUTES", 30)
+
+# Logstash http input that takes JSON arrays of events (heimdall's
+# .../logstash, the vector sidecars' destination). Unset: stdout only.
+LOG_URL = os.environ.get("LOG_URL", "").strip()
+# hostname field of the sent events; the scans' hostname by default
+LOG_HOSTNAME = os.environ.get("LOG_HOSTNAME") or ES_HOSTNAME
+LOG_TAGS = [t.strip() for t in os.environ.get("LOG_TAGS", "client-jail").split(",") if t.strip()]
+LOG_BATCH = env_int("LOG_BATCH", 500)
 
 DB_HOST = os.environ.get("DB_HOST", "db")
 DB_PORT = os.environ.get("DB_PORT", "5432")
@@ -145,6 +161,11 @@ ADVISORY_LOCK_KEY = 0x636A61696C  # "cjail"
 
 logger = logging.getLogger("client-jail")
 
+# ties a run's lines together, in Elasticsearch as client_jail.run
+RUN_ID = uuid.uuid4().hex[:12]
+# every line this run printed, as (record, line), for send_lines()
+LINES: list[tuple[dict, str]] = []
+
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
@@ -154,14 +175,74 @@ def iso(ts: datetime) -> str:
 
 def emit(event: str, **fields) -> None:
     """One JSON line per decision on stdout: the review material in dry-run."""
-    record = {"ts": iso(datetime.now(timezone.utc)), "event": event}
+    record = {"ts": iso(datetime.now(timezone.utc)), "run": RUN_ID, "event": event}
     for k, v in fields.items():
         if isinstance(v, datetime):
             v = iso(v)
         elif isinstance(v, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
             v = str(v)
         record[k] = v
-    print(json.dumps(record, sort_keys=False), flush=True)
+    line = json.dumps(record, sort_keys=False)
+    print(line, flush=True)
+    LINES.append((record, line))
+
+
+def log_events(lines: list[tuple[dict, str]]) -> list[dict]:
+    """The lines as the events a vector sidecar sends: Logstash's fingerprint of
+    hostname, host.name, log.offset and event.original makes their document ids,
+    and the run id inside each line keeps those unique, so a batch sent twice
+    is stored once. A network also goes out as network_range, for an ip_range
+    mapping that a term query on one address matches; network itself stays a
+    string that can be aggregated."""
+    events = []
+    for i, (record, line) in enumerate(lines):
+        fields = dict(record)
+        if "network" in fields:
+            fields["network_range"] = fields["network"]
+        events.append({
+            "@timestamp": record["ts"],
+            "message": line,
+            "event": {"original": line},
+            "log": {"offset": i},
+            "host": {"name": "client-jail"},
+            "hostname": LOG_HOSTNAME,
+            "program": "client-jail",
+            "agent": {"type": "client-jail", "name": "client-jail"},
+            "tags": LOG_TAGS,
+            "client_jail": fields,
+        })
+    return events
+
+
+def send_lines(lines: list[tuple[dict, str]]) -> bool:
+    """POSTs the lines to LOG_URL as gzipped JSON arrays, three tries a batch.
+
+    Logging never stops the jail: the blocks are written by now, so a failure is
+    a warning (the lines are still in the pod log).
+    """
+    events = log_events(lines)
+    for start in range(0, len(events), LOG_BATCH):
+        body = gzip.compress(json.dumps(events[start:start + LOG_BATCH]).encode())
+        error = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(2 ** attempt)
+            try:
+                resp = httpx.post(LOG_URL, content=body, timeout=30, headers={
+                    "Content-Type": "application/json", "Content-Encoding": "gzip"})
+            except httpx.HTTPError as e:
+                error = type(e).__name__
+                continue
+            if resp.status_code < 300:
+                error = None
+                break
+            # 429: Logstash's persisted queue is full; worth retrying
+            error = f"HTTP {resp.status_code}"
+        if error:
+            logger.warning("could not send %d of %d lines to LOG_URL: %s", len(events) - start, len(events), error)
+            return False
+    logger.debug("sent %d lines to LOG_URL", len(events))
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -636,6 +717,25 @@ def connect() -> psycopg.Connection:
                            application_name="client-jail", prepare_threshold=None, autocommit=True)
 
 
+def state_counts(conn: psycopg.Connection) -> dict:
+    """What the cnpg_client_blocks_* and cnpg_client_block_exempt_rows metrics
+    show, for the run summary: blocks in force and expiring within a day by
+    source (manual, jail_r1, jail_r2), and exemptions by source kind."""
+    active = {"manual": 0, "jail_r1": 0, "jail_r2": 0}
+    expiring = dict(active)
+    for source, n_active, n_expiring in conn.execute(
+            """SELECT CASE WHEN source LIKE 'jail:%' THEN lower(replace(source, ':', '_')) ELSE 'manual' END,
+                      count(*) FILTER (WHERE expires IS NULL OR expires > now()),
+                      count(*) FILTER (WHERE expires > now() AND expires <= now() + interval '24 hours')
+                 FROM client_blocks GROUP BY 1"""):
+        active[source], expiring[source] = n_active, n_expiring
+    exempt = {kind or "none": n for kind, n in conn.execute(
+        "SELECT split_part(source, ':', 1), count(*) FROM client_block_exempt GROUP BY 1")}
+    mode_changed = conn.execute("SELECT mode_changed FROM client_jail_state WHERE id = 1").fetchone()[0]
+    return {"active_blocks": active, "expiring_24h": expiring, "exempt_rows": sum(exempt.values()),
+            "exempt_by_source": exempt, "mode_changed": mode_changed}
+
+
 def record(conn: psycopg.Connection, **fields) -> None:
     cols = ", ".join(f"{k} = %s" for k in fields)
     conn.execute(f"UPDATE client_jail_state SET {cols} WHERE id = 1", tuple(fields.values()))
@@ -664,10 +764,19 @@ def main() -> int:
                         level=logging.DEBUG if args.verbose else logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
+    no_writes = args.dry_run or args.end is not None
+    try:
+        return run(args, no_writes)
+    finally:
+        # also after an exception, so the decisions made so far are not lost
+        if LOG_URL and not no_writes and LINES:
+            send_lines(LINES)
+
+
+def run(args: argparse.Namespace, no_writes: bool) -> int:
     started = time.monotonic()
     now = datetime.now(timezone.utc)
     end = args.end or now
-    no_writes = args.dry_run or args.end is not None
 
     conn = connect()
     mode = conn.execute("SELECT mode FROM client_jail_state WHERE id = 1").fetchone()[0]
@@ -677,8 +786,13 @@ def main() -> int:
         record(conn, last_run_started=now)
 
     def finish(error: Optional[str], ok: bool, added: int = 0, would_add: int = 0, **summary) -> None:
+        try:
+            counts = state_counts(conn)
+        except psycopg.Error as e:
+            logger.warning("counting blocks and exemptions: %s", e)
+            counts = {}
         emit("run", mode=mode, write=write, window_end=end, error=error, added=added, would_add=would_add,
-             seconds=round(time.monotonic() - started, 1), **summary)
+             seconds=round(time.monotonic() - started, 1), **summary, **counts)
         if not no_writes:
             fields = dict(last_run_finished=datetime.now(timezone.utc), last_error=error,
                           last_added=added, last_would_add=would_add)

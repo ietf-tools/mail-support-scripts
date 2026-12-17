@@ -132,7 +132,9 @@ Ham signals are `JEV_HAM`, `BAYES_HAM`, `TRUSTED_ENVELOPE_FROM_AUTH`, `WHITELIST
 
 The mode is the `mode` column of `client_jail_state`: `off` records the run and stops, `dry-run` decides and logs without writing blocks, `enforce` writes them. Each run records its result there (`last_run_ok`, `last_error` such as `es_stale`, `es_error` or `cap_reached`, `last_added`, `last_would_add`). It stops with `es_stale` when the newest scan in Elasticsearch is more than 30 minutes old. Once a day it refreshes the SPF ranges of `SPF_DOMAINS` in `client_block_exempt` (source `spf:<domain>`). Jail rows that expired more than 180 days ago are deleted.
 
-Each decision is one JSON line on stdout (`block`, `extend`, `would_block`, `would_extend`, `skip:<why>`, `spf`), followed by a `run` summary.
+Each decision is one JSON line on stdout (`block`, `extend`, `would_block`, `would_extend`, `skip:<why>`, `spf`, `spf_error`), followed by a `run` summary. Every line carries the run's id (`run`). The summary also counts the blocks in force and expiring within 24 hours by source (`active_blocks`, `expiring_24h`: `manual`, `jail_r1`, `jail_r2`) and the exemptions (`exempt_rows`, `exempt_by_source`), the same numbers as the CNPG metrics.
+
+With `LOG_URL` set, a scheduled run also sends its lines to that Logstash http input (the one the mail charts' vector sidecars use), as gzipped JSON arrays of filebeat-shaped events: `program: client-jail`, `host.name: client-jail`, `hostname` = `LOG_HOSTNAME`, `tags` = `LOG_TAGS`, and the line's fields under `client_jail.*` (a block's network also as `client_jail.network_range`, for an `ip_range` mapping). Its decisions and health can then be searched in Elasticsearch next to the scans, without the database or the metrics. `--dry-run` and `--end` runs never send. A failed send is retried twice and then only logged: the blocks are already written.
 
 ```bash
 client-jail                          # one run, as client_jail_state.mode says
@@ -152,6 +154,7 @@ clientJail:
     DB_HOST: db-rw
     R1_ACTION: "550 Blocked for spam. https://example.org/contact/"
     R2_ACTION: "450 Blocked for spam. https://example.org/contact/"
+    LOG_URL: https://logs.example.org/logstash
     DB_PORT: "5432"
     DB_NAME: postfix
   secrets:
@@ -174,6 +177,8 @@ clientJail:
 - `ES_API_KEY` - Elasticsearch API key (`ES_BASIC_AUTH`, `user:password`, is for running by hand)
 - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` - Cloudflare Access service token for `ES_URL` (optional)
 - `ES_MAX_LAG_MINUTES` - newest scan may be at most this old (default: 30)
+- `LOG_URL` - Logstash http input to send the run's JSON lines to (optional; unset sends nothing). It gets no credentials: the network or a proxy in front must allow the job
+- `LOG_HOSTNAME` - `hostname` of the sent events (default: `ES_HOSTNAME`); `LOG_TAGS` - comma-separated tags (default: `client-jail`); `LOG_BATCH` - events per request (default: 500)
 - `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` - postfix database (default host `db`, database `postfix`)
 - `SPF_DOMAINS` - comma-separated SPF names whose ranges are exempt. Setting it replaces the default list: big shared senders (Google, Microsoft, Amazon SES, SendGrid, Mailgun and others) and the email security gateways Mimecast, Proofpoint Essentials, Barracuda, Sophos and Trend Micro
 - Thresholds: `R1_MIN_SCANS`, `R1_MIN_REJECT_SHARE`, `R1_MIN_SENDER_DOMAINS`, `R1_MIN_RECIPIENTS`, `R1_ACTION`, `R1_TTL_DAYS`, `R2_MIN_SCANS`, `R2_MIN_RECIPIENTS`, `R2_MIN_SCORE`, `R2_MIN_HIGH_SHARE`, `R2_ACTION`, `R2_TTL_DAYS`, `MAX_TTL_DAYS`, `WINDOW_HOURS`, `CLEAN_DAYS`
