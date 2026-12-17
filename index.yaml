@@ -3,6 +3,16 @@ entries:
   mail-support-scripts:
   - apiVersion: v2
     appVersion: 1.0.0
+    created: "2026-12-17T18:34:58.531324926Z"
+    description: CronJobs for IETF mail infrastructure maintenance tasks
+    digest: c96ea779459d1ca2b2f5331abeccca8abfd5e579eff88b41b3ba6fdd98c4ec5f
+    name: mail-support-scripts
+    type: application
+    urls:
+    - https://github.com/ietf-tools/mail-support-scripts/releases/download/3.3.0/mail-support-scripts-3.3.0.tgz
+    version: 3.3.0
+  - apiVersion: v2
+    appVersion: 1.0.0
     created: "2026-12-16T19:06:25.977734101Z"
     description: CronJobs for IETF mail infrastructure maintenance tasks
     digest: 00f91d5b06b965f2f1dfb2fffddcc788d8be3cca78573de226a4c6aac2fbeafa
@@ -171,4 +181,4 @@ entries:
     urls:
     - https://github.com/ietf-tools/mail-support-scripts/releases/download/1.0.0/mail-support-scripts-1.0.0.tgz
     version: 1.0.0
-generated: "2026-12-16T19:06:25.977240041Z"
+generated: "2026-12-17T18:34:58.530843332Z"
